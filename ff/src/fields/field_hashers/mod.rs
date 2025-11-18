@@ -84,6 +84,55 @@ impl<F: Field, H: FixedOutputReset + Default + Clone, const SEC_PARAM: usize> Ha
     }
 }
 
+impl<H: FixedOutputReset + Default + Clone, const SEC_PARAM: usize>
+    DefaultFieldHasher<H, SEC_PARAM>
+{
+    /// Optimized implementation which takes in lo_bytes_offset
+    fn from_le_bytes_mod_order<F: PrimeField>(bytes: &[u8], lo_bytes_offset: F) -> F {
+        let num_modulus_bytes = ((F::MODULUS_BIT_SIZE + 7) / 8) as usize;
+        let num_bytes_to_directly_convert = ark_std::cmp::min(num_modulus_bytes - 1, bytes.len());
+        // Copy the leading little-endian bytes directly into a field element.
+        // The number of bytes directly converted must be less than the
+        // number of bytes needed to represent the modulus, as we must begin
+        // modular reduction once the data is of the same number of bytes as the
+        // modulus.
+        let (lo, hi) = bytes.split_at(bytes.len() - num_bytes_to_directly_convert);
+        // Guaranteed to not be None, as the input is less than the modulus size.
+
+        let lo = F::from_random_bytes(&lo).unwrap();
+        let mut hi = F::from_random_bytes(&hi).unwrap();
+        hi *= lo_bytes_offset;
+        hi += lo;
+
+        hi
+    }
+
+    /// Optimized implementation using optimized from_le_bytes_mod_order
+    pub fn hash2field<F: Field, const N: usize>(
+        &self,
+        message: &[u8],
+        lo_bytes_offset: F::BasePrimeField,
+    ) -> [F; N] {
+        let m = F::extension_degree() as usize;
+
+        // The user requests `N` of elements of F_p^m to output per input msg,
+        // each field element comprising `m` BasePrimeField elements.
+        let len_in_bytes = N * m * self.len_per_base_elem;
+        let uniform_bytes = self.expander.expand(message, len_in_bytes);
+
+        let cb = |i| {
+            let base_prime_field_elem = |j| {
+                let elm_offset = self.len_per_base_elem * (j + i * m);
+                let mut bytes = uniform_bytes[elm_offset..][..self.len_per_base_elem].to_vec();
+                bytes.reverse();
+                Self::from_le_bytes_mod_order::<F::BasePrimeField>(&bytes, lo_bytes_offset)
+            };
+            F::from_base_prime_field_elems((0..m).map(base_prime_field_elem)).unwrap()
+        };
+        ark_std::array::from_fn::<F, N, _>(cb)
+    }
+}
+
 pub fn hash_to_field<F: Field, H: XofReader, const SEC_PARAM: usize>(h: &mut H) -> F {
     // The final output of `hash_to_field` will be an array of field
     // elements from F::BaseField, each of size `len_per_elem`.
